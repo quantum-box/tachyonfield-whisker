@@ -36,7 +36,7 @@ use api::Tenant;
 use features::{Feature, MENU};
 use field_glass::{
     AppearanceObserver, AttachButton, Backdrop, Glass, KeyboardDismiss, KeyboardObserver,
-    RefreshControl,
+    RefreshControl, WebSignIn, WebSignInResult,
 };
 #[cfg(target_os = "ios")]
 use field_glass::{
@@ -403,8 +403,21 @@ fn login(token: RwSignal<Option<String>>) -> Element {
     let password = signal(String::new());
     let busy = signal(false);
     let error = signal(String::new());
+    // 認証アプリの確認コードを待っている途中なら Some。
+    let challenge = signal(None::<api::CodeChallenge>);
+    let code = signal(String::new());
 
-    let submit = move || {
+    let finish = move |session: api::Session| {
+        password.set(String::new());
+        code.set(String::new());
+        challenge.set(None);
+        if let Some(refresh_token) = &session.refresh_token {
+            storage::save_refresh_token(refresh_token);
+        }
+        token.set(Some(session.access_token));
+    };
+
+    let submit_password = move || {
         if busy.get_untracked() {
             return;
         }
@@ -419,16 +432,132 @@ fn login(token: RwSignal<Option<String>>) -> Element {
             let result = run_blocking(move || api::sign_in(e.trim(), &p)).await;
             busy.set(false);
             match result {
-                Ok(session) => {
-                    password.set(String::new());
-                    if let Some(refresh_token) = &session.refresh_token {
-                        storage::save_refresh_token(refresh_token);
-                    }
-                    token.set(Some(session.access_token));
+                Ok(api::SignIn::Done(session)) => finish(session),
+                Ok(api::SignIn::NeedsCode(next)) => {
+                    code.set(String::new());
+                    challenge.set(Some(next));
                 }
                 Err(message) => error.set(message),
             }
         });
+    };
+
+    let submit_code = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(current) = challenge.get_untracked() else {
+            return;
+        };
+        let c = code.get_untracked();
+        if !api::is_complete_code(&c) {
+            return;
+        }
+        busy.set(true);
+        error.set(String::new());
+        spawn_local(async move {
+            let result = run_blocking(move || api::confirm_code(&current, &c)).await;
+            busy.set(false);
+            match result {
+                Ok(session) => finish(session),
+                Err(api::CodeError::Expired) => {
+                    // 手続きが切れたら、パスワードの入力からやり直してもらう。
+                    challenge.set(None);
+                    code.set(String::new());
+                    password.set(String::new());
+                    error.set(api::CODE_EXPIRED.into());
+                }
+                Err(failure) => {
+                    code.set(String::new());
+                    error.set(failure.message());
+                }
+            }
+        });
+    };
+
+    let back_to_password = move || {
+        challenge.set(None);
+        code.set(String::new());
+        password.set(String::new());
+        error.set(String::new());
+    };
+
+    // Google・パスキー：サインイン用ブラウザに渡す依頼（JSON）と、戻りを待っている 1 回分。
+    let web_request = signal(String::new());
+    let web_pending = signal(None::<(f64, api::WebSignIn)>);
+    let web_count = signal(0.0_f64);
+
+    let start_web = move |method: api::WebMethod| {
+        if busy.get_untracked() {
+            return;
+        }
+        match api::start_web_sign_in(method) {
+            Ok(request) => {
+                let id = web_count.get_untracked() + 1.0;
+                web_count.set(id);
+                busy.set(true);
+                error.set(String::new());
+                web_request.set(
+                    serde_json::json!({
+                        "id": id,
+                        "url": request.url,
+                        "scheme": api::REDIRECT_SCHEME,
+                    })
+                    .to_string(),
+                );
+                web_pending.set(Some((id, request)));
+            }
+            Err(message) => error.set(message),
+        }
+    };
+
+    let web_done = move |result: WebSignInResult| {
+        let Some((id, pending)) = web_pending.get_untracked() else {
+            return;
+        };
+        if result.id != id {
+            return;
+        }
+        web_pending.set(None);
+        if result.cancelled {
+            busy.set(false);
+            return;
+        }
+        if result.url.is_empty() {
+            busy.set(false);
+            error.set("サインインの画面を開けませんでした。もう一度お試しください".into());
+            return;
+        }
+        let code = match api::read_web_callback(&result.url, &pending.state) {
+            Ok(code) => code,
+            Err(message) => {
+                busy.set(false);
+                error.set(message);
+                return;
+            }
+        };
+        spawn_local(async move {
+            let verifier = pending.verifier;
+            let result = run_blocking(move || api::exchange_web_code(&code, &verifier)).await;
+            busy.set(false);
+            match result {
+                Ok(session) => finish(session),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+
+    let waiting_code = computed(move || challenge.with(Option::is_some));
+    let can_submit = computed(move || {
+        !busy.get()
+            && (!waiting_code.get() || code.with(|c| api::is_complete_code(c)))
+    });
+    let submit = move || {
+        if waiting_code.get_untracked() {
+            submit_code()
+        } else {
+            submit_password()
+        }
     };
 
     let insets = safe_area_insets();
@@ -496,11 +625,23 @@ fn login(token: RwSignal<Option<String>>) -> Element {
                     )),
                 )
                 Text(
-                    value: "アカウントでサインイン",
-                    style: computed(move || css!(color: placeholder_color(), font_size: px(17))),
+                    value: computed(move || {
+                        if waiting_code.get() {
+                            "認証アプリに表示されている 6 桁の確認コードを入力してください"
+                        } else {
+                            "アカウントでサインイン"
+                        }
+                        .to_owned()
+                    }),
+                    style: computed(move || css!(
+                        color: placeholder_color(),
+                        font_size: px(17),
+                        text_align: TextAlign::Center,
+                    )),
                 )
             }
             // ガラスの板の上に入力欄 2 行、間に区切り線。
+            Show(when: move || !waiting_code.get()) {
             View(
                 style: css!(
                     position: PositionKind::Relative,
@@ -532,6 +673,44 @@ fn login(token: RwSignal<Option<String>>) -> Element {
                     )
                 }
             }
+            }
+            // 確認コードの入力欄（数字だけ、6 桁まで）。
+            Show(when: move || waiting_code.get()) {
+                View(
+                    style: css!(
+                        position: PositionKind::Relative,
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                    ),
+                ) {
+                    Glass(corner_radius: 20.0_f32, style: fill(0.0))
+                    View(style: form_row_style()) {
+                        Input(
+                            text: code,
+                            placeholder: "確認コード（6 桁）",
+                            keyboard_type: KeyboardType::Number,
+                            max_length: 6_u32,
+                            auto_focus: true,
+                            auto_capitalize: AutoCapitalize::None,
+                            autocorrect: false,
+                            spell_check: false,
+                            return_key: ReturnKey::Go,
+                            on_input: move |value: String| {
+                                let digits: String = value
+                                    .chars()
+                                    .filter(char::is_ascii_digit)
+                                    .take(6)
+                                    .collect();
+                                if digits != value {
+                                    code.set(digits);
+                                }
+                            },
+                            on_submit: move |_| submit(),
+                            style: computed(move || glass_input_style()),
+                        )
+                    }
+                }
+            }
             View(
                 style: css!(
                     display: Display::Flex,
@@ -560,17 +739,18 @@ fn login(token: RwSignal<Option<String>>) -> Element {
                             height: px(52),
                             border_radius: px(26),
                             background_color: hex(TINT),
-                            opacity: if busy.get() { 0.5 } else { 1.0 },
+                            opacity: if can_submit.get() { 1.0 } else { 0.5 },
                         )
                     }),
                     on_tap: move |_| submit(),
                 ) {
                     Text(
                         value: computed(move || {
-                            if busy.get() {
-                                "サインイン中…"
-                            } else {
-                                "サインイン"
+                            match (busy.get(), waiting_code.get()) {
+                                (true, false) => "サインイン中…",
+                                (true, true) => "確認中…",
+                                (false, false) => "サインイン",
+                                (false, true) => "確認する",
                             }
                             .to_owned()
                         }),
@@ -581,7 +761,97 @@ fn login(token: RwSignal<Option<String>>) -> Element {
                         )),
                     )
                 }
+                Show(when: move || waiting_code.get()) {
+                    View(
+                        style: css!(
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            height: px(44),
+                        ),
+                        on_tap: move |_| {
+                            if !busy.get_untracked() {
+                                back_to_password();
+                            }
+                        },
+                    ) {
+                        Text(
+                            value: "パスワードの入力に戻る",
+                            style: computed(move || css!(color: hex(TINT), font_size: px(17))),
+                        )
+                    }
+                }
+                // パスワードの下に「または」で区切って、Google とパスキーのボタン（Field 本体と同じ並び）。
+                // サインイン用ブラウザは iOS でしか開けないので、ほかでは出さない。
+                Show(when: move || cfg!(target_os = "ios") && !waiting_code.get()) {
+                    View(
+                        style: css!(
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            gap: px(12),
+                            margin_top: px(4),
+                        ),
+                    ) {
+                        View(style: computed(move || css!(flex_grow: 1.0, height: px(0.5), background_color: placeholder_color())))
+                        Text(
+                            value: "または",
+                            style: computed(move || css!(color: placeholder_color(), font_size: px(13))),
+                        )
+                        View(style: computed(move || css!(flex_grow: 1.0, height: px(0.5), background_color: placeholder_color())))
+                    }
+                    WebMethodButton(
+                        label: "Google でサインイン",
+                        busy: busy,
+                        on_tap: move |_| start_web(api::WebMethod::Google),
+                    )
+                    WebMethodButton(
+                        label: "パスキーでサインイン",
+                        busy: busy,
+                        on_tap: move |_| start_web(api::WebMethod::Passkey),
+                    )
+                }
             }
+            WebSignIn(request: web_request, on_done: move |result: WebSignInResult| web_done(result))
+        }
+    }
+}
+
+/// 「Google でサインイン」などの、ガラスの板に文字を載せた控えめなボタン。
+#[component]
+fn web_method_button(label: &'static str, busy: RwSignal<bool>, on_tap: Callback<()>) -> Element {
+    render! {
+        View(
+            style: computed(move || css!(
+                position: PositionKind::Relative,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                height: px(52),
+                opacity: if busy.get() { 0.5 } else { 1.0 },
+            )),
+            on_tap: move |_| on_tap.run(()),
+        ) {
+            Glass(
+                corner_radius: 26.0_f32,
+                style: css!(
+                    position: PositionKind::Absolute,
+                    top: px(0),
+                    bottom: px(0),
+                    left: px(0),
+                    right: px(0),
+                ),
+            )
+            Text(
+                value: label,
+                style: computed(move || css!(
+                    color: hex(LABEL),
+                    font_size: px(17),
+                    font_weight: FontWeight::Numeric(600),
+                )),
+            )
         }
     }
 }

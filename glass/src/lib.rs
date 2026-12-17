@@ -43,6 +43,7 @@ pub fn __whisker_element_module_definition() -> whisker::ElementModuleDefinition
             native_attach_button_schema::element_provider(),
             native_print_button_schema::element_provider(),
             native_document_preview_schema::element_provider(),
+            native_web_sign_in_schema::element_provider(),
         ],
     )
 }
@@ -707,5 +708,52 @@ pub fn document_preview(url: Signal<String>, style: Style) -> Element {
 #[component]
 pub fn document_preview(url: Signal<String>, style: Style) -> Element {
     let _ = (&url, &style);
+    render! { View() }
+}
+
+/// サインイン用ブラウザから戻ってきた結果。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[non_exhaustive]
+pub struct WebSignInResult {
+    /// `request` の `id`。
+    #[serde(default)]
+    pub id: f64,
+    /// 戻り先の URL（`?code=…&state=…`）。開けなかった・閉じられたときは空。
+    #[serde(default)]
+    pub url: String,
+    /// 人が閉じた。
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[non_exhaustive]
+pub struct WebSignInDoneEvent {
+    #[serde(default)]
+    pub detail: WebSignInResult,
+}
+
+#[doc(hidden)]
+#[whisker::module_element(name = "field-glass:WebSignIn", measurement = None)]
+pub fn native_web_sign_in(request: Signal<String>, style: Style, on_done: WebSignInDoneEvent) {}
+
+/// 見えない部品。`request`（JSON `{"id", "url", "scheme"}`）の `id` が変わるたびに、
+/// `url` を iOS のサインイン用ブラウザで開き、`scheme` の URL に戻ってきたら `on_done` を呼ぶ。
+/// iOS 以外は開けないので何もしない。
+#[cfg(target_os = "ios")]
+#[component]
+pub fn web_sign_in(request: Signal<String>, on_done: Callback<WebSignInResult>) -> Element {
+    use whisker::css::PositionKind;
+    NativeWebSignIn::builder()
+        .request(request)
+        .style(css!(position: PositionKind::Absolute, width: px(0), height: px(0)))
+        .on_done(move |e: WebSignInDoneEvent| on_done.run(e.detail))
+        .build()
+}
+
+#[cfg(not(target_os = "ios"))]
+#[component]
+pub fn web_sign_in(request: Signal<String>, on_done: Callback<WebSignInResult>) -> Element {
+    let _ = (&request, &on_done);
     render! { View() }
 }
