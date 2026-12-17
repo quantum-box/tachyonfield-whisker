@@ -234,6 +234,172 @@ fn confirm_code_with(
     session_from(value).map_err(CodeError::Other)
 }
 
+// ------------------------------------------------ Google・パスキーでのサインイン
+//
+// Cognito のサインイン画面（マネージドログイン）をサインイン用ブラウザで開き、
+// 認可コード＋PKCE で受け取る。パスキーはこの画面でしか使えず、Google 連携もここで動く。
+// 戻り先 `tachyonfield-whisker://auth/callback` は、アプリクライアント（fieldv2-public-pkce）に
+// tachyonfield の PR #4655 で登録する。それがマージされるまでは、本番ではブラウザから戻れない。
+
+const AUTHORIZE_URL: &str = "https://auth-pool.n1.tachy.one/oauth2/authorize";
+const TOKEN_URL: &str = "https://auth-pool.n1.tachy.one/oauth2/token";
+/// 戻り先。このアプリ専用のもの。
+const REDIRECT_URI: &str = "tachyonfield-whisker://auth/callback";
+/// サインイン用ブラウザが戻り先として見張るスキーム。
+pub const REDIRECT_SCHEME: &str = "tachyonfield-whisker";
+const SCOPES: &str = "openid email profile aws.cognito.signin.user.admin";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WebMethod {
+    Google,
+    Passkey,
+}
+
+/// ブラウザで開くサインイン 1 回分。`state` と `verifier` は戻ってくるまで手元に持つ。
+#[derive(Clone, Debug)]
+pub struct WebSignIn {
+    pub url: String,
+    pub state: String,
+    pub verifier: String,
+}
+
+fn random_url_safe(bytes: usize) -> Result<String, String> {
+    use base64::Engine;
+    let mut buffer = vec![0u8; bytes];
+    getrandom::getrandom(&mut buffer).map_err(|_| "サインインを準備できませんでした")?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buffer))
+}
+
+fn code_challenge(verifier: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+}
+
+fn web_sign_in_url(method: WebMethod, state: &str, challenge: &str) -> String {
+    let mut parameters = vec![
+        ("client_id", COGNITO_CLIENT_ID),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("lang", "ja"),
+        ("redirect_uri", REDIRECT_URI),
+        ("response_type", "code"),
+        ("scope", SCOPES),
+        ("state", state),
+    ];
+    match method {
+        // Cognito の画面を飛ばして Google へ。複数の Google アカウントから選べるようにする。
+        WebMethod::Google => {
+            parameters.push(("identity_provider", "Google"));
+            parameters.push(("prompt", "select_account"));
+        }
+        // 前のサインインが残っていても、パスキーを使う画面を必ず出す。
+        WebMethod::Passkey => parameters.push(("prompt", "login")),
+    }
+    let query: Vec<String> = parameters
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", encode_query(value)))
+        .collect();
+    format!("{AUTHORIZE_URL}?{}", query.join("&"))
+}
+
+/// Google またはパスキーでのサインインを始める。
+pub fn start_web_sign_in(method: WebMethod) -> Result<WebSignIn, String> {
+    let verifier = random_url_safe(64)?;
+    let state = random_url_safe(32)?;
+    Ok(WebSignIn {
+        url: web_sign_in_url(method, &state, &code_challenge(&verifier)),
+        state,
+        verifier,
+    })
+}
+
+fn decode_query(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        i += 2;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 戻り先の URL から認可コードを取り出す。`state` が違うもの・断られたものは通さない。
+pub fn read_web_callback(callback: &str, expected_state: &str) -> Result<String, String> {
+    let rest = callback
+        .strip_prefix(REDIRECT_URI)
+        .ok_or("サインインの戻り先が違います。もう一度お試しください")?;
+    if !rest.is_empty() && !rest.starts_with('?') {
+        return Err("サインインの戻り先が違います。もう一度お試しください".into());
+    }
+    let query = rest.strip_prefix('?').unwrap_or_default();
+    let query = query.split('#').next().unwrap_or_default();
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "code" => code = Some(decode_query(value)),
+            "state" => state = Some(decode_query(value)),
+            "error" => error = Some(decode_query(value)),
+            _ => {}
+        }
+    }
+    if state.as_deref() != Some(expected_state) {
+        return Err("サインインの手続きが途中で切れました。もう一度お試しください。".into());
+    }
+    if error.is_some() {
+        return Err("サインインできませんでした。もう一度お試しください".into());
+    }
+    code.filter(|code| !code.is_empty())
+        .ok_or_else(|| "サインインできませんでした。もう一度お試しください".into())
+}
+
+fn session_from_token_response(value: &Value) -> Result<Session, String> {
+    let access_token = value["access_token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or("サインイン結果にトークンがありません")?;
+    Ok(Session {
+        access_token,
+        refresh_token: value["refresh_token"].as_str().map(str::to_owned),
+    })
+}
+
+/// 受け取った認可コードを、トークンに換える。
+pub fn exchange_web_code(code: &str, verifier: &str) -> Result<Session, String> {
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", COGNITO_CLIENT_ID),
+        ("code", code),
+        ("redirect_uri", REDIRECT_URI),
+        ("code_verifier", verifier),
+    ];
+    let value: Value = match agent().post(TOKEN_URL).send_form(&form) {
+        Ok(response) => response.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, _)) => {
+            return Err("サインインの手続きが途中で切れました。もう一度お試しください。".into());
+        }
+        Err(error) => return Err(format!("通信できません: {error}")),
+    };
+    session_from_token_response(&value)
+}
+
 /// 保存しておいたリフレッシュトークンで、新しいアクセストークンを取る。
 pub fn refresh(refresh_token: &str) -> Result<Session, String> {
     session_from(
@@ -1593,6 +1759,65 @@ mod tests {
             let expired = move |_: &str, _: Value| Err(rejected(kind));
             assert_eq!(confirm_code_with(&expired, &challenge, "000000").err(), Some(CodeError::Expired));
         }
+    }
+
+    fn query_value(url: &str, key: &str) -> Option<String> {
+        let query = url.split_once('?')?.1;
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == key).then(|| decode_query(v))
+        })
+    }
+
+    #[test]
+    fn web_sign_in_urls() {
+        let google = web_sign_in_url(WebMethod::Google, "st", "ch");
+        assert!(google.starts_with("https://auth-pool.n1.tachy.one/oauth2/authorize?"));
+        assert_eq!(query_value(&google, "identity_provider").as_deref(), Some("Google"));
+        assert_eq!(query_value(&google, "prompt").as_deref(), Some("select_account"));
+        assert_eq!(
+            query_value(&google, "redirect_uri").as_deref(),
+            Some("tachyonfield-whisker://auth/callback")
+        );
+        assert!(REDIRECT_URI.starts_with(&format!("{REDIRECT_SCHEME}://")));
+        assert_eq!(query_value(&google, "response_type").as_deref(), Some("code"));
+        assert_eq!(query_value(&google, "code_challenge_method").as_deref(), Some("S256"));
+        assert_eq!(query_value(&google, "scope").as_deref(), Some(SCOPES));
+        assert_eq!(query_value(&google, "state").as_deref(), Some("st"));
+
+        let passkey = web_sign_in_url(WebMethod::Passkey, "st", "ch");
+        assert_eq!(query_value(&passkey, "identity_provider"), None);
+        assert_eq!(query_value(&passkey, "prompt").as_deref(), Some("login"));
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc_7636() {
+        // RFC 7636 付録 B の例。
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let started = start_web_sign_in(WebMethod::Passkey).unwrap();
+        assert_eq!(query_value(&started.url, "state").as_deref(), Some(started.state.as_str()));
+        assert_eq!(
+            query_value(&started.url, "code_challenge"),
+            Some(code_challenge(&started.verifier))
+        );
+    }
+
+    #[test]
+    fn reads_web_callback() {
+        assert_eq!(
+            read_web_callback("tachyonfield-whisker://auth/callback?code=abc%2D1&state=st", "st"),
+            Ok("abc-1".into())
+        );
+        assert!(read_web_callback("tachyonfield-whisker://auth/callback?code=abc&state=other", "st").is_err());
+        assert!(read_web_callback("tachyonfield-whisker://auth/callback?error=access_denied&state=st", "st").is_err());
+        assert!(read_web_callback("evil://auth/callback?code=abc&state=st", "st").is_err());
+        assert!(read_web_callback("tachyon-native://auth/callback?code=abc&state=st", "st").is_err());
+        assert!(read_web_callback("tachyonfield-whisker://auth/callbackx?code=abc&state=st", "st").is_err());
+        let session = session_from_token_response(&json!({ "access_token": "a", "refresh_token": "r" })).unwrap();
+        assert_eq!((session.access_token.as_str(), session.refresh_token.as_deref()), ("a", Some("r")));
     }
 
     #[test]

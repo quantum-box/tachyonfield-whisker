@@ -36,7 +36,7 @@ use api::Tenant;
 use features::{Feature, MENU};
 use field_glass::{
     AppearanceObserver, AttachButton, Backdrop, Glass, KeyboardDismiss, KeyboardObserver,
-    RefreshControl,
+    RefreshControl, WebSignIn, WebSignInResult,
 };
 #[cfg(target_os = "ios")]
 use field_glass::{
@@ -482,6 +482,71 @@ fn login(token: RwSignal<Option<String>>) -> Element {
         error.set(String::new());
     };
 
+    // Google・パスキー：サインイン用ブラウザに渡す依頼（JSON）と、戻りを待っている 1 回分。
+    let web_request = signal(String::new());
+    let web_pending = signal(None::<(f64, api::WebSignIn)>);
+    let web_count = signal(0.0_f64);
+
+    let start_web = move |method: api::WebMethod| {
+        if busy.get_untracked() {
+            return;
+        }
+        match api::start_web_sign_in(method) {
+            Ok(request) => {
+                let id = web_count.get_untracked() + 1.0;
+                web_count.set(id);
+                busy.set(true);
+                error.set(String::new());
+                web_request.set(
+                    serde_json::json!({
+                        "id": id,
+                        "url": request.url,
+                        "scheme": api::REDIRECT_SCHEME,
+                    })
+                    .to_string(),
+                );
+                web_pending.set(Some((id, request)));
+            }
+            Err(message) => error.set(message),
+        }
+    };
+
+    let web_done = move |result: WebSignInResult| {
+        let Some((id, pending)) = web_pending.get_untracked() else {
+            return;
+        };
+        if result.id != id {
+            return;
+        }
+        web_pending.set(None);
+        if result.cancelled {
+            busy.set(false);
+            return;
+        }
+        if result.url.is_empty() {
+            busy.set(false);
+            error.set("サインインの画面を開けませんでした。もう一度お試しください".into());
+            return;
+        }
+        let code = match api::read_web_callback(&result.url, &pending.state) {
+            Ok(code) => code,
+            Err(message) => {
+                busy.set(false);
+                error.set(message);
+                return;
+            }
+        };
+        spawn_local(async move {
+            let verifier = pending.verifier;
+            let result = run_blocking(move || api::exchange_web_code(&code, &verifier)).await;
+            busy.set(false);
+            match result {
+                Ok(session) => finish(session),
+                Err(message) => error.set(message),
+            }
+        });
+    };
+
     let waiting_code = computed(move || challenge.with(Option::is_some));
     let can_submit = computed(move || {
         !busy.get()
@@ -717,7 +782,76 @@ fn login(token: RwSignal<Option<String>>) -> Element {
                         )
                     }
                 }
+                // パスワードの下に「または」で区切って、Google とパスキーのボタン（Field 本体と同じ並び）。
+                // サインイン用ブラウザは iOS でしか開けないので、ほかでは出さない。
+                Show(when: move || cfg!(target_os = "ios") && !waiting_code.get()) {
+                    View(
+                        style: css!(
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            gap: px(12),
+                            margin_top: px(4),
+                        ),
+                    ) {
+                        View(style: computed(move || css!(flex_grow: 1.0, height: px(0.5), background_color: placeholder_color())))
+                        Text(
+                            value: "または",
+                            style: computed(move || css!(color: placeholder_color(), font_size: px(13))),
+                        )
+                        View(style: computed(move || css!(flex_grow: 1.0, height: px(0.5), background_color: placeholder_color())))
+                    }
+                    WebMethodButton(
+                        label: "Google でサインイン",
+                        busy: busy,
+                        on_tap: move |_| start_web(api::WebMethod::Google),
+                    )
+                    WebMethodButton(
+                        label: "パスキーでサインイン",
+                        busy: busy,
+                        on_tap: move |_| start_web(api::WebMethod::Passkey),
+                    )
+                }
             }
+            WebSignIn(request: web_request, on_done: move |result: WebSignInResult| web_done(result))
+        }
+    }
+}
+
+/// 「Google でサインイン」などの、ガラスの板に文字を載せた控えめなボタン。
+#[component]
+fn web_method_button(label: &'static str, busy: RwSignal<bool>, on_tap: Callback<()>) -> Element {
+    render! {
+        View(
+            style: computed(move || css!(
+                position: PositionKind::Relative,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                height: px(52),
+                opacity: if busy.get() { 0.5 } else { 1.0 },
+            )),
+            on_tap: move |_| on_tap.run(()),
+        ) {
+            Glass(
+                corner_radius: 26.0_f32,
+                style: css!(
+                    position: PositionKind::Absolute,
+                    top: px(0),
+                    bottom: px(0),
+                    left: px(0),
+                    right: px(0),
+                ),
+            )
+            Text(
+                value: label,
+                style: computed(move || css!(
+                    color: hex(LABEL),
+                    font_size: px(17),
+                    font_weight: FontWeight::Numeric(600),
+                )),
+            )
         }
     }
 }

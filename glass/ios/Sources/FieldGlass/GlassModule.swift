@@ -106,6 +106,12 @@ public final class GlassModule: Module {
                     view.setUrl(value.asString ?? "")
                 }
             }
+            View("field-glass:WebSignIn", FieldWebSignInView.self) {
+                Prop("request") { (view: FieldWebSignInView, value: WhiskerValue) in
+                    view.setRequest(value.asString ?? "")
+                }
+                Events("done")
+            }
             View("field-glass:AppearanceObserver", FieldAppearanceObserverView.self) {
                 Events("change", "layout", "motion")
             }
