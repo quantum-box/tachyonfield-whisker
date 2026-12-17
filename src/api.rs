@@ -52,7 +52,36 @@ pub struct Session {
 /// 画面側はこれを見て、リフレッシュトークンで取り直す。
 pub const EXPIRED: &str = "サインインの有効期限が切れました。もう一度サインインしてください";
 
-fn cognito(target: &str, body: Value) -> Result<Value, String> {
+/// Cognito が断ったときの中身。`kind` は `__type`（`CodeMismatchException` など）。
+#[derive(Debug)]
+enum CognitoFailure {
+    Rejected { kind: String, message: Option<String> },
+    Transport(String),
+}
+
+impl CognitoFailure {
+    fn kind(&self) -> &str {
+        match self {
+            Self::Rejected { kind, .. } => kind,
+            Self::Transport(_) => "",
+        }
+    }
+
+    /// 画面に出す文言。
+    fn describe(self) -> String {
+        match self {
+            Self::Rejected { kind, message } => match kind.as_str() {
+                "NotAuthorizedException" => REJECTED.into(),
+                "UserNotFoundException" => "このアカウントは見つかりません".into(),
+                "UserNotConfirmedException" => "アカウントの確認が終わっていません".into(),
+                _ => message.unwrap_or_else(|| "サインインに失敗しました".into()),
+            },
+            Self::Transport(error) => error,
+        }
+    }
+}
+
+fn cognito_raw(target: &str, body: Value) -> Result<Value, CognitoFailure> {
     let response = agent()
         .post(COGNITO_ENDPOINT)
         .set("Content-Type", "application/x-amz-json-1.1")
@@ -62,22 +91,22 @@ fn cognito(target: &str, body: Value) -> Result<Value, String> {
         )
         .send_string(&body.to_string());
     match response {
-        Ok(response) => response.into_json().map_err(|e| e.to_string()),
+        Ok(response) => response
+            .into_json()
+            .map_err(|e| CognitoFailure::Transport(e.to_string())),
         Err(ureq::Error::Status(_, response)) => {
             let value: Value = response.into_json().unwrap_or(Value::Null);
-            let kind = value["__type"].as_str().unwrap_or_default();
-            Err(match kind {
-                "NotAuthorizedException" => REJECTED.into(),
-                "UserNotFoundException" => "このアカウントは見つかりません".into(),
-                "UserNotConfirmedException" => "アカウントの確認が終わっていません".into(),
-                _ => value["message"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "サインインに失敗しました".into()),
+            Err(CognitoFailure::Rejected {
+                kind: value["__type"].as_str().unwrap_or_default().to_owned(),
+                message: value["message"].as_str().map(str::to_owned),
             })
         }
-        Err(error) => Err(format!("通信できません: {error}")),
+        Err(error) => Err(CognitoFailure::Transport(format!("通信できません: {error}"))),
     }
+}
+
+fn cognito(target: &str, body: Value) -> Result<Value, String> {
+    cognito_raw(target, body).map_err(CognitoFailure::describe)
 }
 
 fn session_from(value: Value) -> Result<Session, String> {
@@ -97,16 +126,112 @@ fn session_from(value: Value) -> Result<Session, String> {
     })
 }
 
+/// パスワードでのサインインの結果。認証アプリの確認コードが要るアカウントでは
+/// `NeedsCode` が返るので、`confirm_code` で 6 桁を送って続ける。
+pub enum SignIn {
+    Done(Session),
+    NeedsCode(CodeChallenge),
+}
+
+/// 確認コードを送るときに要るもの。Cognito の手続きは約 3 分で切れる。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeChallenge {
+    pub session: String,
+    pub username: String,
+}
+
+/// 確認コードを送って失敗したとき。
+#[derive(Debug, PartialEq)]
+pub enum CodeError {
+    /// コードが違う。同じ画面でもう一度入れてもらう。
+    WrongCode,
+    /// 手続きが切れた。パスワードの入力からやり直す。
+    Expired,
+    /// そのほか（通信できない など）。
+    Other(String),
+}
+
+pub const WRONG_CODE: &str =
+    "確認コードが正しくありません。認証アプリに表示されている最新の 6 桁を入力してください。";
+pub const CODE_EXPIRED: &str = "サインインの手続きが途中で切れました。もう一度お試しください。";
+
+impl CodeError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::WrongCode => WRONG_CODE.into(),
+            Self::Expired => CODE_EXPIRED.into(),
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
+/// 確認コードが 6 桁の数字としてそろっているか。
+pub fn is_complete_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// ID とパスワードで Cognito にサインインする。
-pub fn sign_in(username: &str, password: &str) -> Result<Session, String> {
-    session_from(cognito(
+pub fn sign_in(username: &str, password: &str) -> Result<SignIn, String> {
+    sign_in_with(&cognito_raw, username, password)
+}
+
+fn sign_in_with(
+    call: &dyn Fn(&str, Value) -> Result<Value, CognitoFailure>,
+    username: &str,
+    password: &str,
+) -> Result<SignIn, String> {
+    let value = call(
         "InitiateAuth",
         json!({
             "AuthFlow": "USER_PASSWORD_AUTH",
             "ClientId": COGNITO_CLIENT_ID,
             "AuthParameters": { "USERNAME": username, "PASSWORD": password },
         }),
-    )?)
+    )
+    .map_err(CognitoFailure::describe)?;
+    if value["ChallengeName"].as_str() == Some("SOFTWARE_TOKEN_MFA") {
+        let session = value["Session"]
+            .as_str()
+            .ok_or("確認コードの手続きを始められませんでした")?
+            .to_owned();
+        let username = value["ChallengeParameters"]["USER_ID_FOR_SRP"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(username)
+            .to_owned();
+        return Ok(SignIn::NeedsCode(CodeChallenge { session, username }));
+    }
+    session_from(value).map(SignIn::Done)
+}
+
+/// 認証アプリの 6 桁で、途中のサインインを終える。
+pub fn confirm_code(challenge: &CodeChallenge, code: &str) -> Result<Session, CodeError> {
+    confirm_code_with(&cognito_raw, challenge, code)
+}
+
+fn confirm_code_with(
+    call: &dyn Fn(&str, Value) -> Result<Value, CognitoFailure>,
+    challenge: &CodeChallenge,
+    code: &str,
+) -> Result<Session, CodeError> {
+    let value = call(
+        "RespondToAuthChallenge",
+        json!({
+            "ChallengeName": "SOFTWARE_TOKEN_MFA",
+            "ClientId": COGNITO_CLIENT_ID,
+            "Session": challenge.session,
+            "ChallengeResponses": {
+                "USERNAME": challenge.username,
+                "SOFTWARE_TOKEN_MFA_CODE": code,
+            },
+        }),
+    )
+    .map_err(|failure| match failure.kind() {
+        "CodeMismatchException" => CodeError::WrongCode,
+        "NotAuthorizedException" | "ExpiredCodeException" => CodeError::Expired,
+        _ => CodeError::Other(failure.describe()),
+    })?;
+    session_from(value).map_err(CodeError::Other)
 }
 
 /// 保存しておいたリフレッシュトークンで、新しいアクセストークンを取る。
@@ -1396,5 +1521,85 @@ mod tests {
         assert_eq!(receipt_used(message), Some(("rc_01abc".into(), "2026-11-03".into())));
         assert_eq!(receipt_used("expectedVersion does not match"), None);
         assert_eq!(encode_query("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    fn rejected(kind: &str) -> CognitoFailure {
+        CognitoFailure::Rejected { kind: kind.into(), message: Some("rejected".into()) }
+    }
+
+    #[test]
+    fn code_challenge_then_code_signs_in() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let call = |target: &str, body: Value| {
+            calls.borrow_mut().push((target.to_owned(), body));
+            Ok(match target {
+                "InitiateAuth" => json!({
+                    "ChallengeName": "SOFTWARE_TOKEN_MFA",
+                    "Session": "sess-1",
+                    "ChallengeParameters": { "USER_ID_FOR_SRP": "user-sub-1" },
+                }),
+                _ => json!({
+                    "AuthenticationResult": { "AccessToken": "access-1", "RefreshToken": "refresh-1" },
+                }),
+            })
+        };
+
+        let Ok(SignIn::NeedsCode(challenge)) = sign_in_with(&call, "a@example.com", "pw") else {
+            panic!("確認コードの画面に進むはず");
+        };
+        assert_eq!(
+            challenge,
+            CodeChallenge { session: "sess-1".into(), username: "user-sub-1".into() }
+        );
+
+        let session = confirm_code_with(&call, &challenge, "123456").expect("サインインできるはず");
+        assert_eq!(session.access_token, "access-1");
+        assert_eq!(session.refresh_token.as_deref(), Some("refresh-1"));
+
+        let calls = calls.borrow();
+        let (target, body) = &calls[1];
+        assert_eq!(target, "RespondToAuthChallenge");
+        assert_eq!(
+            body,
+            &json!({
+                "ChallengeName": "SOFTWARE_TOKEN_MFA",
+                "ClientId": COGNITO_CLIENT_ID,
+                "Session": "sess-1",
+                "ChallengeResponses": { "USERNAME": "user-sub-1", "SOFTWARE_TOKEN_MFA_CODE": "123456" },
+            })
+        );
+    }
+
+    #[test]
+    fn challenge_without_user_id_uses_typed_name() {
+        let call = |_: &str, _: Value| {
+            Ok(json!({ "ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "s", "ChallengeParameters": {} }))
+        };
+        let Ok(SignIn::NeedsCode(challenge)) = sign_in_with(&call, "a@example.com", "pw") else {
+            panic!("確認コードの画面に進むはず");
+        };
+        assert_eq!(challenge.username, "a@example.com");
+    }
+
+    #[test]
+    fn wrong_or_expired_code() {
+        let challenge = CodeChallenge { session: "s".into(), username: "u".into() };
+        let wrong = |_: &str, _: Value| Err(rejected("CodeMismatchException"));
+        let error = confirm_code_with(&wrong, &challenge, "000000").err().unwrap();
+        assert_eq!(error, CodeError::WrongCode);
+        assert_eq!(error.message(), WRONG_CODE);
+
+        for kind in ["NotAuthorizedException", "ExpiredCodeException"] {
+            let expired = move |_: &str, _: Value| Err(rejected(kind));
+            assert_eq!(confirm_code_with(&expired, &challenge, "000000").err(), Some(CodeError::Expired));
+        }
+    }
+
+    #[test]
+    fn code_must_be_six_digits() {
+        assert!(is_complete_code("012345"));
+        assert!(!is_complete_code("12345"));
+        assert!(!is_complete_code("12345a"));
+        assert!(!is_complete_code("１２３４５６"));
     }
 }
